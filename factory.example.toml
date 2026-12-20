@@ -1,0 +1,35 @@
+# Copy this template to your workspace as factory.toml.
+# The workspace is the directory you run `factory` from, or set FACTORY_HOME.
+
+[executor]
+# opencode | claude | codex | custom
+kind = "opencode"
+bin = "opencode"
+# Optional model for opencode (or extra CLI args for any harness):
+# model = "provider/model"
+# extra_args = []
+
+# Custom executor example (list argv; {prompt} and {title} are substituted):
+# kind = "custom"
+# command = ["my-harness", "run", "--title", "{title}", "{prompt}"]
+
+[project]
+# Repository the factory works on. For a new project created with
+# `factory new-project --candidate <slug>`, set this to that repo path.
+repo = "./projects/demo"
+test_command = ["python3", "-m", "unittest", "discover", "-s", "tests", "-q"]
+# Files/directories hashed at cycle open; builder may not edit or delete them.
+protected = ["tests"]
+
+[selection]
+# Same 100-point rubric/gates as the high-star opportunity research report.
+min_total = 70
+min_adoption = 24
+hype_cap = 49
+
+[limits]
+stage_timeout_seconds = 2700
+test_timeout_seconds = 1800
+max_cycles = 10
+project_budget_usd = 25.0
+tick_min_interval_seconds = 60
