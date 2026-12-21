@@ -826,6 +826,9 @@ def cmd_tick(args: argparse.Namespace) -> int:
         ideated = False
         if not feature:
             if lc["auto_ideate"]:
+                if os.environ.get("FACTORY_DRY_RUN") == "1":
+                    print("[dry-run] no backlog feature; ideation skipped")
+                    return 0
                 feature = ideate_feature(con, cfg, project)
                 ideated = bool(feature)
                 if not feature:
