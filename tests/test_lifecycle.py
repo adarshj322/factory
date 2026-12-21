@@ -32,6 +32,7 @@ auto_start_approved = true
 ideation_cooldown_seconds = 10
 ideation_timeout_seconds = 5
 max_ideation_failures = 2
+completion_gate = false
 """
 
 SCORES = {"demo": 15, "distribution": 15, "category_wedge": 15,

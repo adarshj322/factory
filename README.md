@@ -55,12 +55,13 @@ State lives in the workspace (`state/journal.db`, `runs/`, `evidence/`). `factor
 
 When no backlog feature is queued, `tick` runs the **ideate** stage (`factory/prompts/ideate.md`): the executor researches the repository and writes one next-feature line to `state/next-feature.txt`; the factory validates it, appends `- [ ] <feature>` to `backlog.md`, and opens the next cycle. Duplicate, invalid or missing ideas count as failures; the loop backs off by `ideation_cooldown_seconds`, and after `max_ideation_failures` stops the project as `ideation-exhausted`.
 
-The loop also decides when to stop a project automatically (`[lifecycle] auto_stop = true`):
+The loop also decides when to stop a project automatically. With `completion_gate = true` (default), after each completed cycle (or every `completion_review_every_cycles`) the next `tick` runs the **completion review** stage (`factory/prompts/complete.md`): the executor inspects the repo, README/docs, tests, backlog and thesis, then writes `{"decision":"done"|"continue", ...}` to `state/completion.json`. `done` auto-stops the project with reason `agent-done`; `continue` resumes cycles (including beyond `max_cycles` up to `hard_max_cycles`). Deterministic stop rules also fire for:
 
-- `cycle-limit` — `max_cycles` completed cycles
 - `budget-exhausted` — run + ideation spend reaches `project_budget_usd`
 - `blocked` — a cycle hit the no-progress/retry limit
 - `ideation-exhausted` — repeated ideation failures without a new feature
+- `hard-cycle-limit` — safety ceiling `hard_max_cycles` (default `max_cycles + 15`)
+- `cycle-limit` — legacy behavior when `completion_gate = false`
 
 On auto-stop the project is archived and the **best ranked candidate** gets an evidence packet (`packet-ready`), logged in `status`. The loop then waits for the one human gate: `factory approve <slug> --by "Name" [--github public|private]`. After approval the next `tick` starts the project automatically and resumes cycles. If no candidate is `packet-ready`, `tick` queues the top ranked candidate; if none exists, refresh the portfolio with `factory scan`/`rank`.
 
@@ -74,6 +75,10 @@ auto_start_approved = true
 ideation_cooldown_seconds = 1800
 ideation_timeout_seconds = 900
 max_ideation_failures = 3
+completion_gate = true
+completion_review_every_cycles = 1
+completion_timeout_seconds = 900
+hard_max_cycles = 25
 ```
 
 ## Executors

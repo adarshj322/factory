@@ -35,6 +35,12 @@ auto_start_approved = true
 ideation_cooldown_seconds = 1800
 ideation_timeout_seconds = 900
 max_ideation_failures = 3
+# Agent decides completion before auto-archiving; max_cycles becomes a review
+# checkpoint and hard_max_cycles is the safety ceiling.
+completion_gate = true
+completion_review_every_cycles = 1
+completion_timeout_seconds = 900
+hard_max_cycles = 25
 
 [limits]
 stage_timeout_seconds = 2700

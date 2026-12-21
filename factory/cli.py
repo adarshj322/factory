@@ -126,6 +126,11 @@ CREATE TABLE IF NOT EXISTS discovery (
   status TEXT NOT NULL, session_id TEXT, cost_usd REAL DEFAULT 0,
   receipt TEXT, idea TEXT, error TEXT, started_at TEXT NOT NULL,
   finished_at TEXT);
+CREATE TABLE IF NOT EXISTS completion (
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  cycle_n INTEGER, status TEXT NOT NULL, decision TEXT, summary TEXT, gaps TEXT,
+  session_id TEXT, cost_usd REAL DEFAULT 0, receipt TEXT, error TEXT,
+  started_at TEXT NOT NULL, finished_at TEXT);
 """
 
 
@@ -497,8 +502,14 @@ def execute_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
                     (utcnow(), cycle["id"]))
         done = con.execute("SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
                            (project["id"],)).fetchone()[0]
-        if done >= int(cfg["limits"].get("max_cycles", 10)):
-            if lifecycle_cfg(cfg)["auto_stop"]:
+        lc = lifecycle_cfg(cfg)
+        if lc["completion_gate"]:
+            every = max(1, lc["completion_review_every_cycles"])
+            if done % every == 0:
+                meta_set(con, "completion_pending", str(done))
+                log_event(con, "completion-review-due", payload={"cycle": done})
+        elif done >= int(cfg["limits"].get("max_cycles", 10)):
+            if lc["auto_stop"]:
                 auto_stop_project(con, project, "cycle-limit")
             else:
                 con.execute("UPDATE project SET status='release-proposed' WHERE id=?",
@@ -560,6 +571,12 @@ def lifecycle_cfg(cfg: dict) -> dict:
         "ideation_timeout_seconds": int(
             lc.get("ideation_timeout_seconds", limits.get("stage_timeout_seconds", 2700))),
         "max_ideation_failures": int(lc.get("max_ideation_failures", 3)),
+        "completion_gate": bool(lc.get("completion_gate", True)),
+        "completion_review_every_cycles": int(lc.get("completion_review_every_cycles", 1)),
+        "completion_timeout_seconds": int(
+            lc.get("completion_timeout_seconds", limits.get("stage_timeout_seconds", 2700))),
+        "hard_max_cycles": int(lc.get("hard_max_cycles",
+                                      int(limits.get("max_cycles", 10)) + 15)),
     }
 
 
@@ -588,7 +605,11 @@ def project_stop_reason(con: sqlite3.Connection, cfg: dict,
     done = con.execute(
         "SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
         (project["id"],)).fetchone()[0]
-    if done >= int(cfg["limits"].get("max_cycles", 10)):
+    max_cycles = int(cfg["limits"].get("max_cycles", 10))
+    if lc["completion_gate"]:
+        if done >= lc["hard_max_cycles"]:
+            return "hard-cycle-limit"
+    elif done >= max_cycles:
         return "cycle-limit"
     budget = float(cfg["limits"].get("project_budget_usd", 0) or 0)
     if budget > 0 and project_spent(con, project["id"]) >= budget:
@@ -717,6 +738,125 @@ def ideate_feature(con: sqlite3.Connection, cfg: dict,
     return idea or None
 
 
+def render_completion_prompt(con: sqlite3.Connection, project: sqlite3.Row,
+                             out_path: Path, cycle_n: int) -> str:
+    template_path = PROMPTS_DIR / "complete.md"
+    template = template_path.read_text() if template_path.exists() else (
+        "Project thesis: {{THESIS}}\nRepository: {{REPO}}\nPrior cycles:\n{{PRIOR}}\n"
+        "Decide whether the project is done and write JSON to {{OUT_PATH}}.\n"
+    )
+    prior = []
+    for c in con.execute("SELECT n, feature, status FROM cycle WHERE project_id=? "
+                         "ORDER BY n", (project["id"],)):
+        prior.append(f"- cycle {c['n']} [{c['status']}]: {c['feature']}")
+    last = con.execute(
+        "SELECT r.receipt FROM run r JOIN cycle c ON r.cycle_id=c.id "
+        "WHERE c.project_id=? AND r.stage IN ('review','publish') AND r.status='done' "
+        "ORDER BY r.id DESC LIMIT 1", (project["id"],)).fetchone()
+    if last and last["receipt"] and Path(last["receipt"]).exists():
+        prior.append("\nLatest receipt excerpt:\n" +
+                     Path(last["receipt"]).read_text()[:2500])
+    return (template
+            .replace("{{THESIS}}", project["thesis"] or "")
+            .replace("{{REPO}}", project["repo"])
+            .replace("{{CYCLE_N}}", str(cycle_n))
+            .replace("{{OUT_PATH}}", str(out_path))
+            .replace("{{BACKLOG_PATH}}", str(BACKLOG_PATH))
+            .replace("{{PRIOR}}", "\n".join(prior) or "(no completed cycles yet)"))
+
+
+def completion_review(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
+                      cycle_n: int) -> str | None:
+    """Ask the executor whether the project is done; return done/continue/None."""
+    lc = lifecycle_cfg(cfg)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = STATE_DIR / "completion.json"
+    out_path.unlink(missing_ok=True)
+    attempt = con.execute(
+        "SELECT COALESCE(MAX(attempt),0)+1 FROM completion WHERE project_id=?",
+        (project["id"],)).fetchone()[0]
+    started = utcnow()
+    prompt = render_completion_prompt(con, project, out_path, cycle_n)
+    title = f"factory {project['slug']} completion a{attempt}"
+    result = run_executor(cfg, prompt, title, project["repo"],
+                          lc["completion_timeout_seconds"])
+    decision = None
+    summary = ""
+    gaps: list = []
+    err = result.get("stderr") or ""
+    if result["exit_code"] == 0 and not result["timed_out"]:
+        if out_path.exists():
+            raw = out_path.read_text(errors="replace").strip()
+            if raw.startswith("```"):
+                lines = raw.splitlines()
+                if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                    raw = "\n".join(lines[1:-1]).strip()
+            try:
+                data = json.loads(raw)
+            except ValueError as e:
+                err = err or f"invalid completion JSON: {e}"
+                data = None
+            if isinstance(data, dict):
+                cand = str(data.get("decision", "")).strip().lower()
+                if cand in ("done", "continue"):
+                    decision = cand
+                    summary = str(data.get("summary", ""))[:1000]
+                    g = data.get("remaining_gaps", [])
+                    gaps = g if isinstance(g, list) else [str(g)]
+                else:
+                    err = err or f"invalid completion decision: {cand!r}"
+            elif data is not None:
+                err = err or "completion JSON must be an object"
+        else:
+            err = err or "completion review wrote no completion file"
+    else:
+        err = err or ("timed out" if result["timed_out"] else
+                      f"executor exit {result['exit_code']}")
+
+    status = "done" if decision else "failed"
+    meta_set(con, "completion_pending", "")
+    if decision:
+        meta_set(con, "last_success_at", utcnow())
+        log_event(con, f"completion-{decision}",
+                  payload={"cycle": cycle_n, "summary": summary, "gaps": gaps})
+    else:
+        log_event(con, "completion-review-failed",
+                  payload={"cycle": cycle_n, "error": err[:500]})
+
+    d = RUNS_DIR / f"completion-p{project['id']}-a{attempt}"
+    d.mkdir(parents=True, exist_ok=True)
+    receipt = d / "receipt.md"
+    lines = [
+        f"# completion review receipt — attempt {attempt}", "",
+        f"- time: {utcnow()}",
+        f"- cycle: {cycle_n}",
+        f"- status: {status}",
+        f"- decision: {decision or '—'}",
+        f"- summary: {summary or '—'}",
+        f"- exit code: {result['exit_code']}",
+        f"- timed out: {result['timed_out']}",
+        f"- session: {result['session']}",
+        f"- cost usd: {result.get('cost', 0):.4f}",
+    ]
+    if gaps:
+        lines += ["", "## Remaining gaps", ""] + [f"- {g}" for g in gaps]
+    if err:
+        lines += ["", "## Error", "", err[:1500]]
+    if result.get("text"):
+        lines += ["", "## Output", "", result["text"][-4000:]]
+    receipt.write_text("\n".join(lines) + "\n")
+    con.execute(
+        "INSERT INTO completion(project_id, attempt, cycle_n, status, decision, "
+        "summary, gaps, session_id, cost_usd, receipt, error, started_at, finished_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (project["id"], attempt, cycle_n, status, decision, summary,
+         json.dumps(gaps), result.get("session"), result.get("cost", 0.0),
+         str(receipt), err or None, started, utcnow()))
+    out_path.unlink(missing_ok=True)
+    con.commit()
+    return decision
+
+
 def queue_next_candidate(con: sqlite3.Connection) -> str | None:
     """Ensure the best next ranked candidate has an evidence packet ready."""
     ensure_candidate_schema(con)
@@ -819,6 +959,24 @@ def cmd_tick(args: argparse.Namespace) -> int:
             return 0
     if project["status"] != "active":
         print("project is release-proposed; a human must confirm-release or archive it")
+        return 0
+    pending = meta_get(con, "completion_pending")
+    if lc["completion_gate"] and pending and not open_cycle(con, project["id"]):
+        try:
+            pending_cycle = int(float(pending))
+        except ValueError:
+            pending_cycle = 0
+        decision = completion_review(con, cfg, project, pending_cycle)
+        if decision == "done":
+            nxt = auto_stop_project(con, project, "agent-done")
+            print(f"project {project['slug']} auto-stopped (agent-done)"
+                  + (f"; next candidate '{nxt}' packet-ready for human approval"
+                     if nxt else ""))
+            return 0
+        if decision == "continue":
+            print("completion review: continue; next tick resumes cycle discovery")
+            return 0
+        print("completion review failed; continuing normal loop")
         return 0
     cycle = open_cycle(con, project["id"])
     if not cycle:
@@ -1376,6 +1534,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     fails = meta_get(con, f"ideation_failures_{project['id']}", "0")
     print(f"ideation failures: {fails}  pending next candidate: "
           f"{meta_get(con, 'pending_next_candidate') or '—'}")
+    comp = con.execute(
+        "SELECT decision, summary, cycle_n FROM completion WHERE project_id=? "
+        "ORDER BY id DESC LIMIT 1", (project["id"],)).fetchone()
+    if comp:
+        print(f"last completion review: {comp['decision']} (cycle {comp['cycle_n']})"
+              + (f" — {comp['summary']}" if comp["summary"] else ""))
     print(f"next due: {meta_get(con, 'next_due_at', '0')}  last success: {meta_get(con, 'last_success_at')}")
     return 0
 
@@ -1558,7 +1722,8 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--reason", required=True,
                     choices=["market-miss", "maintain-expired", "kill", "pivot",
                              "cycle-limit", "budget-exhausted", "blocked",
-                             "ideation-exhausted"])
+                             "ideation-exhausted", "agent-done",
+                             "hard-cycle-limit"])
     ar.set_defaults(fn=cmd_archive)
     return p
 

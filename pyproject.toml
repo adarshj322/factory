@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "factory-skill"
-version = "0.3.0"
+version = "0.4.0"
 description = "Portable autonomous software factory: opportunity selection, build cycles, Agent Skill and MCP tools"
 readme = "README.md"
 requires-python = ">=3.11"
