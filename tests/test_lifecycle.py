@@ -171,6 +171,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn(cands["delta"]["status"], ("packet-ready", "approved"))
         self.assertEqual(cands["delta"]["status"], "packet-ready")
         self.assertTrue(Path(cands["delta"]["evidence_path"]).exists())
+        self.assertIn("cycle-limit", (cli.STATE_DIR / "notifications.jsonl").read_text())
 
         # Human go, then the next tick starts the approved project automatically.
         code, out, err = self.run_cli("approve", "delta", "--by", "Ada Lovelace")

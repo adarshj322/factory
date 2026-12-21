@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -147,6 +148,50 @@ def meta_set(con: sqlite3.Connection, key: str, value: str) -> None:
 def log_event(con: sqlite3.Connection, kind: str, run_id: int | None = None, payload: dict | None = None) -> None:
     con.execute("INSERT INTO event(ts, kind, run_id, payload) VALUES(?,?,?,?)",
                 (utcnow(), kind, run_id, json.dumps(payload or {}, sort_keys=True)))
+
+
+def notify(con: sqlite3.Connection, cfg: dict, title: str, message: str,
+           payload: dict | None = None) -> dict:
+    """Persist a notification and fan it out to optional command/webhook hooks."""
+    ncfg = cfg.get("notifications") or {}
+    entry = {"ts": utcnow(), "title": title, "message": message,
+             "payload": payload or {}}
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    jsonl = STATE_DIR / "notifications.jsonl"
+    with jsonl.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+    log = STATE_DIR / "notifications.log"
+    with log.open("a", encoding="utf-8") as f:
+        f.write(f"{entry['ts']} {title}: {message}\n")
+    print(f"NOTIFICATION: {title} — {message}")
+    log_event(con, "notification",
+              payload={"title": title, "message": message,
+                       "reason": (payload or {}).get("reason")})
+    result: dict = {"path": str(jsonl), "title": title, "message": message,
+                    "command": None, "webhook": None}
+    cmd = ncfg.get("command")
+    if isinstance(cmd, list) and cmd:
+        argv = [str(a).replace("{title}", title).replace("{message}", message)
+                for a in cmd]
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            result["command"] = {"exit": res.returncode,
+                                 "stderr": (res.stderr or "")[-300:]}
+        except Exception as e:
+            result["command"] = {"error": str(e)}
+    url = ncfg.get("webhook_url")
+    if url:
+        try:
+            data = json.dumps(entry).encode()
+            req = urllib.request.Request(
+                str(url), data=data,
+                headers={"Content-Type": "application/json", "User-Agent": "factory"},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                result["webhook"] = {"status": r.status}
+        except Exception as e:
+            result["webhook"] = {"error": str(e)}
+    return result
 
 
 def protected_manifest(paths: list[str], base: Path) -> str:
@@ -551,7 +596,7 @@ def execute_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
                 log_event(con, "completion-review-due", payload={"cycle": done})
         elif done >= int(cfg["limits"].get("max_cycles", 10)):
             if lc["auto_stop"]:
-                auto_stop_project(con, project, "cycle-limit")
+                auto_stop_project(con, cfg, project, "cycle-limit")
             else:
                 con.execute("UPDATE project SET status='release-proposed' WHERE id=?",
                             (project["id"],))
@@ -930,7 +975,37 @@ def queue_next_candidate(con: sqlite3.Connection) -> str | None:
     return row["slug"]
 
 
-def auto_stop_project(con: sqlite3.Connection, project: sqlite3.Row,
+def stop_reason_detail(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
+                       reason: str) -> tuple[str, str]:
+    cycles_done = con.execute(
+        "SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
+        (project["id"],)).fetchone()[0]
+    limits = cfg.get("limits") or {}
+    lc = lifecycle_cfg(cfg)
+    if reason == "agent-done":
+        detail = "agent completion review decided the project is done"
+        comp = con.execute(
+            "SELECT summary FROM completion WHERE project_id=? AND decision='done' "
+            "ORDER BY id DESC LIMIT 1", (project["id"],)).fetchone()
+        if comp and comp["summary"]:
+            detail += f": {comp['summary']}"
+    elif reason == "cycle-limit":
+        detail = f"reached max_cycles ({limits.get('max_cycles', 10)})"
+    elif reason == "hard-cycle-limit":
+        detail = f"reached hard_max_cycles safety ceiling ({lc['hard_max_cycles']})"
+    elif reason == "budget-exhausted":
+        detail = (f"spend ${project_spent(con, project['id']):.2f} reached budget "
+                  f"${float(limits.get('project_budget_usd', 0) or 0):.2f}")
+    elif reason == "blocked":
+        detail = "a cycle hit the retry/no-progress limit"
+    elif reason == "ideation-exhausted":
+        detail = "repeated ideation failures produced no next feature"
+    else:
+        detail = reason
+    return str(cycles_done), detail
+
+
+def auto_stop_project(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
                       reason: str) -> str | None:
     now = utcnow()
     con.execute("UPDATE project SET status='archived', archive_reason=?, completed_at=? "
@@ -939,6 +1014,18 @@ def auto_stop_project(con: sqlite3.Connection, project: sqlite3.Row,
               payload={"slug": project["slug"], "reason": reason})
     meta_set(con, "next_due_at", "0")
     nxt = queue_next_candidate(con)
+    con.commit()
+    cycles, detail = stop_reason_detail(con, cfg, project, reason)
+    if nxt:
+        next_msg = (f" Next candidate '{nxt}' is packet-ready for human approval: "
+                    f"factory approve {nxt} --by \"Name\" --github public.")
+    else:
+        next_msg = " No ranked candidate ready; run factory scan/rank."
+    msg = (f"{project['slug']} stopped after {cycles} cycles: {reason} ({detail})."
+           f"{next_msg}")
+    notify(con, cfg, f"Factory stopped: {project['slug']} ({reason})", msg,
+           {"project": project["slug"], "reason": reason, "cycles": int(cycles),
+            "next_candidate": nxt})
     con.commit()
     return nxt
 
@@ -993,7 +1080,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
     if lc["auto_stop"]:
         reason = project_stop_reason(con, cfg, project)
         if reason:
-            nxt = auto_stop_project(con, project, reason)
+            nxt = auto_stop_project(con, cfg, project, reason)
             msg = f"project {project['slug']} auto-stopped ({reason})"
             if nxt:
                 msg += f"; next candidate '{nxt}' packet-ready for human approval"
@@ -1010,7 +1097,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
             pending_cycle = 0
         decision = completion_review(con, cfg, project, pending_cycle)
         if decision == "done":
-            nxt = auto_stop_project(con, project, "agent-done")
+            nxt = auto_stop_project(con, cfg, project, "agent-done")
             print(f"project {project['slug']} auto-stopped (agent-done)"
                   + (f"; next candidate '{nxt}' packet-ready for human approval"
                      if nxt else ""))
@@ -1034,7 +1121,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 if not feature:
                     fails = int(meta_get(con, f"ideation_failures_{project['id']}", "0") or 0)
                     if fails >= lc["max_ideation_failures"] and lc["auto_stop"]:
-                        nxt = auto_stop_project(con, project, "ideation-exhausted")
+                        nxt = auto_stop_project(con, cfg, project, "ideation-exhausted")
                         print(f"project {project['slug']} auto-stopped (ideation-exhausted)"
                               + (f"; next candidate '{nxt}' packet-ready for human approval"
                                  if nxt else ""))
@@ -1691,7 +1778,22 @@ def cmd_archive(args: argparse.Namespace) -> int:
                 "WHERE id=?", (args.reason, utcnow(), project["id"]))
     log_event(con, "project-archived", payload={"reason": args.reason})
     con.commit()
+    cfg = load_config()
+    cycles, detail = stop_reason_detail(con, cfg, project, args.reason)
+    notify(con, cfg, f"Factory stopped: {project['slug']} ({args.reason})",
+           f"{project['slug']} archived by human after {cycles} cycles: {args.reason} ({detail}).",
+           {"project": project["slug"], "reason": args.reason, "cycles": int(cycles)})
+    con.commit()
     print(f"project {project['slug']} archived ({args.reason}); the portfolio may open the next project")
+    return 0
+
+
+def cmd_notify_test(args: argparse.Namespace) -> int:
+    con = connect()
+    ensure_candidate_schema(con)
+    cfg = load_config()
+    notify(con, cfg, args.title, args.message, {"test": True})
+    con.commit()
     return 0
 
 
@@ -1749,6 +1851,10 @@ def build_parser() -> argparse.ArgumentParser:
     nc.add_argument("--feature", required=True)
     nc.set_defaults(fn=cmd_new_cycle)
     sub.add_parser("candidates").set_defaults(fn=cmd_candidates)
+    nt = sub.add_parser("notify-test")
+    nt.add_argument("--title", default="Factory notification test")
+    nt.add_argument("--message", default="Notifications are configured.")
+    nt.set_defaults(fn=cmd_notify_test)
     sub.add_parser("mcp").set_defaults(fn=cmd_mcp)
     sub.add_parser("tick").set_defaults(fn=cmd_tick)
     sub.add_parser("status").set_defaults(fn=cmd_status)

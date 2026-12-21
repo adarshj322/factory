@@ -81,6 +81,23 @@ completion_timeout_seconds = 900
 hard_max_cycles = 25
 ```
 
+## Notifications
+
+Every project stop (auto-stop or human archive) sends a notification with the reason, cycle count, and next candidate. Notifications are always:
+
+- appended to `state/notifications.jsonl` and `state/notifications.log`,
+- printed as `NOTIFICATION: ...` to stdout/systemd journal.
+
+For a real push, configure `[notifications]` in `factory.toml`:
+
+```toml
+[notifications]
+command = ["curl", "-sS", "-X", "POST", "-H", "Title: {title}", "-d", "{message}", "https://ntfy.sh/your-topic"]
+# or: webhook_url = "https://hooks.slack.com/services/..."
+```
+
+`command` is an argv list with `{title}`/`{message}` placeholders; `webhook_url` receives JSON. Test with `factory notify-test`.
+
 ## Executors
 
 Set `[executor] kind` in `factory.toml`:

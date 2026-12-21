@@ -178,6 +178,10 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(proj["archive_reason"], "agent-done")
         self.assertEqual(cand["status"], "packet-ready")
         self.assertTrue(Path(cand["evidence_path"]).exists())
+        notif = (cli.STATE_DIR / "notifications.jsonl").read_text()
+        self.assertIn("agent-done", notif)
+        self.assertIn("delta", notif)
+        self.assertIn("Factory stopped", notif)
 
     def test_tick_completion_continue_resumes_loop(self):
         self.insert_project("alpha")
@@ -208,6 +212,24 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(proj["status"], "active")
         self.assertEqual(pending, "")
         self.assertEqual(cycles, 1)
+
+    def test_notify_command_hook_and_log(self):
+        con = cli.connect()
+        cfg = cli.load_config()
+        outfile = self.root / "hook.txt"
+        cfg["notifications"] = {"command": [
+            "/usr/bin/python3", "-c",
+            "import sys,pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+            str(outfile), "{title}|{message}"]}
+        res = cli.notify(con, cfg, "Title T", "Message M", {"reason": "test"})
+        con.commit()
+        con.close()
+        self.assertEqual(res["command"]["exit"], 0)
+        self.assertEqual(outfile.read_text(), "Title T|Message M")
+        lines = (cli.STATE_DIR / "notifications.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["payload"]["reason"], "test")
+        self.assertIn("Title T: Message M", (cli.STATE_DIR / "notifications.log").read_text())
 
     def test_hard_cycle_limit_safety_ceiling(self):
         self.insert_project("alpha")

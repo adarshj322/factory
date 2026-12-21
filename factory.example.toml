@@ -49,3 +49,10 @@ test_timeout_seconds = 1800
 max_cycles = 10
 project_budget_usd = 25.0
 tick_min_interval_seconds = 60
+
+[notifications]
+# Stop notifications are always written to state/notifications.jsonl and .log.
+# Optional argv command; {title} and {message} are substituted per argument:
+# command = ["notify-send", "{title}", "{message}"]
+# Optional HTTP webhook receiving JSON {ts,title,message,payload}:
+# webhook_url = ""
