@@ -27,6 +27,15 @@ min_total = 70
 min_adoption = 24
 hype_cap = 49
 
+[lifecycle]
+# Always-on loop: auto-ideate next features and auto-stop/queue next project.
+auto_ideate = true
+auto_stop = true
+auto_start_approved = true
+ideation_cooldown_seconds = 1800
+ideation_timeout_seconds = 900
+max_ideation_failures = 3
+
 [limits]
 stage_timeout_seconds = 2700
 test_timeout_seconds = 1800

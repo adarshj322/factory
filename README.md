@@ -31,10 +31,12 @@ factory evidence <slug>                      # writes evidence/<slug>.md packet
 Human go is required before a project is created:
 
 ```bash
-factory approve <slug> --by "Your Name"      # human only
-factory new-project --candidate <slug> [--github private|public]
-factory archive --reason market-miss         # human only
+factory approve <slug> --by "Your Name" [--github private|public]   # human only
+factory new-project --candidate <slug> [--github private|public]   # manual alternative
+factory archive --reason market-miss                               # human only
 ```
+
+After human approval, the next `tick` automatically starts the approved project (local repo, plus GitHub if `--github` was given).
 
 ## Build loop
 
@@ -48,6 +50,31 @@ FACTORY_DRY_RUN=1 factory tick               # mechanics test, no model calls
 ```
 
 State lives in the workspace (`state/journal.db`, `runs/`, `evidence/`). `factory tick` is long-running (up to `stage_timeout_seconds`, default 45 min) — run it from a timer/cron, or start it detached.
+
+### Always-on lifecycle (autonomous features + stop decisions)
+
+When no backlog feature is queued, `tick` runs the **ideate** stage (`factory/prompts/ideate.md`): the executor researches the repository and writes one next-feature line to `state/next-feature.txt`; the factory validates it, appends `- [ ] <feature>` to `backlog.md`, and opens the next cycle. Duplicate, invalid or missing ideas count as failures; the loop backs off by `ideation_cooldown_seconds`, and after `max_ideation_failures` stops the project as `ideation-exhausted`.
+
+The loop also decides when to stop a project automatically (`[lifecycle] auto_stop = true`):
+
+- `cycle-limit` — `max_cycles` completed cycles
+- `budget-exhausted` — run + ideation spend reaches `project_budget_usd`
+- `blocked` — a cycle hit the no-progress/retry limit
+- `ideation-exhausted` — repeated ideation failures without a new feature
+
+On auto-stop the project is archived and the **best ranked candidate** gets an evidence packet (`packet-ready`), logged in `status`. The loop then waits for the one human gate: `factory approve <slug> --by "Name" [--github public|private]`. After approval the next `tick` starts the project automatically and resumes cycles. If no candidate is `packet-ready`, `tick` queues the top ranked candidate; if none exists, refresh the portfolio with `factory scan`/`rank`.
+
+Configure with `[lifecycle]` in `factory.toml`:
+
+```toml
+[lifecycle]
+auto_ideate = true
+auto_stop = true
+auto_start_approved = true
+ideation_cooldown_seconds = 1800
+ideation_timeout_seconds = 900
+max_ideation_failures = 3
+```
 
 ## Executors
 
@@ -103,6 +130,7 @@ factory/prompts/    bundled stage prompts (or override in workspace prompts/)
 - `factory new-project --github` creates the repo via `gh` and pushes over HTTPS using the authenticated `gh` credential helper.
 - Phase 0 publish is a **shadow receipt**; the loop does not push project branches automatically.
 - `factory approve` is a CLI trust gate, not cryptographic authentication; restrict workspace access accordingly.
+- Ideation relies on the executor writing `state/next-feature.txt` (OpenCode runs with `--auto`; custom executors must permit writes to that path).
 
 ## Development
 

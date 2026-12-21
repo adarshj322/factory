@@ -24,7 +24,7 @@ factory candidates
 factory evidence <slug>
 ```
 
-Ranking uses the 65-point star-growth / 35-point durable-adoption rubric with gates, sub-criterion floors, adoption floor and 49-point hype cap.
+Ranking uses the 65-point star-growth / 35-point durable-adoption rubric with gates, sub-criterion floors, adoption floor and 49-point hype cap. `factory approve <slug> --by "<human>" [--github public|private]` is the human go; a following tick starts the approved project automatically.
 
 ## Human-only gates
 
@@ -47,6 +47,8 @@ FACTORY_DRY_RUN=1 factory tick            # mechanics test without model calls
 ```
 
 `factory tick` is long-running (up to stage_timeout_seconds, default 45 min). Prefer a timer/cron or detached background tick; use MCP `factory_tick` for async start.
+
+When backlog is empty, `tick` automatically runs the **ideate** stage to research and append one next feature; after repeated failures it stops the project. The loop also auto-stops a project at `max_cycles`, budget exhaustion, blocked cycles, or ideation exhaustion, then prepares the next ranked candidate's evidence packet. Only `factory approve` (human go) starts the next project — never run it automatically.
 
 ## MCP server
 

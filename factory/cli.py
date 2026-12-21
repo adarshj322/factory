@@ -120,7 +120,12 @@ CREATE TABLE IF NOT EXISTS candidate (
   report_path TEXT, verdict TEXT, status TEXT NOT NULL DEFAULT 'scanned',
   total REAL, adoption REAL, score_detail TEXT, created_at TEXT NOT NULL,
   updated_at TEXT, ranked_at TEXT, evidence_path TEXT,
-  approved_by TEXT, approved_at TEXT, kill_reason TEXT);
+  approved_by TEXT, approved_at TEXT, kill_reason TEXT, github_visibility TEXT);
+CREATE TABLE IF NOT EXISTS discovery (
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  status TEXT NOT NULL, session_id TEXT, cost_usd REAL DEFAULT 0,
+  receipt TEXT, idea TEXT, error TEXT, started_at TEXT NOT NULL,
+  finished_at TEXT);
 """
 
 
@@ -340,29 +345,21 @@ def parse_model_output(stdout: str, kind: str) -> dict:
     return parse_generic_output(stdout)
 
 
-def run_model_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
-                    cycle: sqlite3.Row, stage: str, attempt: int) -> dict:
-    if os.environ.get("FACTORY_DRY_RUN") == "1":
-        return {"exit_code": 0, "timed_out": False, "session": f"dry-{stage}-{attempt}",
-                "cost": 0.0, "text": f"[dry-run] {stage} stage for cycle {cycle['n']}",
-                "stderr": "", "duration": 0}
-
-    prompt = render_prompt(con, project, cycle, stage)
+def run_executor(cfg: dict, prompt: str, title: str, cwd: str | Path,
+                 timeout: int) -> dict:
     ex = executor_settings(cfg)
     kind = str(ex.get("kind", "opencode")).lower()
-    title = f"factory c{cycle['n']} {stage} a{attempt}"
     try:
         cmd = executor_command(cfg, prompt, title)
     except ValueError as e:
         return {"exit_code": 1, "timed_out": False, "session": None, "cost": 0.0,
                 "text": "", "stderr": str(e), "duration": 0}
-
     started = time.time()
-    proc = subprocess.Popen(cmd, cwd=project["repo"], stdout=subprocess.PIPE,
+    proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     timed_out = False
     try:
-        out, err = proc.communicate(timeout=cfg["limits"]["stage_timeout_seconds"])
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         proc.send_signal(signal.SIGTERM)
@@ -378,6 +375,19 @@ def run_model_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
             "session": parsed["session"], "cost": parsed["cost"],
             "text": parsed["text"], "stderr": (err or "")[-4000:],
             "duration": int(time.time() - started)}
+
+
+def run_model_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
+                    cycle: sqlite3.Row, stage: str, attempt: int) -> dict:
+    if os.environ.get("FACTORY_DRY_RUN") == "1":
+        return {"exit_code": 0, "timed_out": False, "session": f"dry-{stage}-{attempt}",
+                "cost": 0.0, "text": f"[dry-run] {stage} stage for cycle {cycle['n']}",
+                "stderr": "", "duration": 0}
+
+    prompt = render_prompt(con, project, cycle, stage)
+    title = f"factory c{cycle['n']} {stage} a{attempt}"
+    return run_executor(cfg, prompt, title, project["repo"],
+                        cfg["limits"]["stage_timeout_seconds"])
 
 
 def run_verify(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
@@ -487,10 +497,13 @@ def execute_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
                     (utcnow(), cycle["id"]))
         done = con.execute("SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
                            (project["id"],)).fetchone()[0]
-        if done >= cfg["limits"]["max_cycles"]:
-            con.execute("UPDATE project SET status='release-proposed' WHERE id=?",
-                        (project["id"],))
-            meta_set(con, "release_proposal", f"{done} cycles done at {utcnow()}")
+        if done >= int(cfg["limits"].get("max_cycles", 10)):
+            if lifecycle_cfg(cfg)["auto_stop"]:
+                auto_stop_project(con, project, "cycle-limit")
+            else:
+                con.execute("UPDATE project SET status='release-proposed' WHERE id=?",
+                            (project["id"],))
+                meta_set(con, "release_proposal", f"{done} cycles done at {utcnow()}")
         meta_set(con, "next_due_at", "0")
     elif not ok:
         failures = [r for r in stage_runs(con, cycle["id"], stage) if r["status"] == "failed"]
@@ -536,6 +549,218 @@ def create_cycle(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
     return con.execute("SELECT * FROM cycle WHERE id=?", (cur.lastrowid,)).fetchone()
 
 
+def lifecycle_cfg(cfg: dict) -> dict:
+    lc = cfg.get("lifecycle") or {}
+    limits = cfg.get("limits") or {}
+    return {
+        "auto_ideate": bool(lc.get("auto_ideate", True)),
+        "auto_stop": bool(lc.get("auto_stop", True)),
+        "auto_start_approved": bool(lc.get("auto_start_approved", True)),
+        "ideation_cooldown_seconds": int(lc.get("ideation_cooldown_seconds", 1800)),
+        "ideation_timeout_seconds": int(
+            lc.get("ideation_timeout_seconds", limits.get("stage_timeout_seconds", 2700))),
+        "max_ideation_failures": int(lc.get("max_ideation_failures", 3)),
+    }
+
+
+def project_spent(con: sqlite3.Connection, project_id: int) -> float:
+    runs = con.execute(
+        "SELECT COALESCE(SUM(cost_usd),0) FROM run r JOIN cycle c "
+        "ON r.cycle_id=c.id WHERE c.project_id=?", (project_id,)).fetchone()[0]
+    disc = con.execute(
+        "SELECT COALESCE(SUM(cost_usd),0) FROM discovery WHERE project_id=?",
+        (project_id,)).fetchone()[0]
+    return float(runs or 0) + float(disc or 0)
+
+
+def project_stop_reason(con: sqlite3.Connection, cfg: dict,
+                        project: sqlite3.Row) -> str | None:
+    lc = lifecycle_cfg(cfg)
+    if not lc["auto_stop"]:
+        return None
+    if project["status"] == "release-proposed":
+        return "cycle-limit"
+    blocked = con.execute(
+        "SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='blocked'",
+        (project["id"],)).fetchone()[0]
+    if blocked:
+        return "blocked"
+    done = con.execute(
+        "SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
+        (project["id"],)).fetchone()[0]
+    if done >= int(cfg["limits"].get("max_cycles", 10)):
+        return "cycle-limit"
+    budget = float(cfg["limits"].get("project_budget_usd", 0) or 0)
+    if budget > 0 and project_spent(con, project["id"]) >= budget:
+        return "budget-exhausted"
+    failures = int(meta_get(con, f"ideation_failures_{project['id']}", "0") or 0)
+    if failures >= lc["max_ideation_failures"]:
+        return "ideation-exhausted"
+    return None
+
+
+def render_ideate_prompt(con: sqlite3.Connection, project: sqlite3.Row,
+                         idea_path: Path) -> str:
+    template_path = PROMPTS_DIR / "ideate.md"
+    template = template_path.read_text() if template_path.exists() else (
+        "Project thesis: {{THESIS}}\nRepository: {{REPO}}\nPrior cycles:\n{{PRIOR}}\n"
+        "Research the repository and write one next feature line to {{IDEA_PATH}}.\n"
+    )
+    prior = []
+    for c in con.execute("SELECT n, feature, status FROM cycle WHERE project_id=? "
+                         "ORDER BY n", (project["id"],)):
+        prior.append(f"- cycle {c['n']} [{c['status']}]: {c['feature']}")
+    last = con.execute(
+        "SELECT r.receipt FROM run r JOIN cycle c ON r.cycle_id=c.id "
+        "WHERE c.project_id=? AND r.stage IN ('review','publish') AND r.status='done' "
+        "ORDER BY r.id DESC LIMIT 1", (project["id"],)).fetchone()
+    if last and last["receipt"] and Path(last["receipt"]).exists():
+        prior.append("\nLatest receipt excerpt:\n" +
+                     Path(last["receipt"]).read_text()[:2500])
+    return (template
+            .replace("{{THESIS}}", project["thesis"] or "")
+            .replace("{{REPO}}", project["repo"])
+            .replace("{{IDEA_PATH}}", str(idea_path))
+            .replace("{{BACKLOG_PATH}}", str(BACKLOG_PATH))
+            .replace("{{PRIOR}}", "\n".join(prior) or "(no completed cycles yet)"))
+
+
+def ideate_feature(con: sqlite3.Connection, cfg: dict,
+                   project: sqlite3.Row) -> str | None:
+    """Research the repo and append one new feature line to the backlog."""
+    lc = lifecycle_cfg(cfg)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    idea_path = STATE_DIR / "next-feature.txt"
+    idea_path.unlink(missing_ok=True)
+    attempt = con.execute(
+        "SELECT COALESCE(MAX(attempt),0)+1 FROM discovery WHERE project_id=?",
+        (project["id"],)).fetchone()[0]
+    started = utcnow()
+    prompt = render_ideate_prompt(con, project, idea_path)
+    title = f"factory {project['slug']} ideate a{attempt}"
+    result = run_executor(cfg, prompt, title, project["repo"],
+                          lc["ideation_timeout_seconds"])
+    idea = ""
+    err = result.get("stderr") or ""
+    if result["exit_code"] == 0 and not result["timed_out"]:
+        if idea_path.exists():
+            raw = [line.strip() for line in idea_path.read_text(errors="replace").splitlines()
+                   if line.strip()]
+            if raw:
+                first = raw[0]
+                first = re.sub(r"^(?:[-*]\s*)?(?:\[[ xX]\]\s*)?", "", first).strip()
+                first = first.strip("\"'`").strip()
+                first = re.sub(r"\s+", " ", first)
+                existing = {r["feature"] for r in con.execute(
+                    "SELECT feature FROM cycle WHERE project_id=?", (project["id"],))}
+                pending = set()
+                if BACKLOG_PATH.exists():
+                    pending = {line.strip()[6:].strip() for line in BACKLOG_PATH.read_text().splitlines()
+                               if line.strip().startswith("- [ ] ")}
+                if 8 <= len(first) <= 300 and first not in existing and first not in pending:
+                    idea = first
+                else:
+                    err = err or "idea rejected (empty, duplicate or out of length bounds)"
+        else:
+            err = err or "ideation produced no next-feature file"
+    else:
+        err = err or ("timed out" if result["timed_out"] else
+                      f"executor exit {result['exit_code']}")
+
+    if idea:
+        BACKLOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        base = BACKLOG_PATH.read_text() if BACKLOG_PATH.exists() else (
+            "# Feature backlog\n\nAuto-generated and human-authored queue.\n\n")
+        if base and not base.endswith("\n"):
+            base += "\n"
+        BACKLOG_PATH.write_text(base + f"- [ ] {idea}\n")
+        meta_set(con, f"ideation_failures_{project['id']}", "0")
+        meta_set(con, "next_due_at", "0")
+        meta_set(con, "last_success_at", utcnow())
+        log_event(con, "feature-ideated", payload={"idea": idea, "attempt": attempt})
+        status = "done"
+    else:
+        failed = int(meta_get(con, f"ideation_failures_{project['id']}", "0") or 0) + 1
+        meta_set(con, f"ideation_failures_{project['id']}", str(failed))
+        meta_set(con, "next_due_at",
+                 str(int(time.time()) + lc["ideation_cooldown_seconds"]))
+        log_event(con, "ideation-failed",
+                  payload={"attempt": attempt, "error": err[:500], "failures": failed})
+        status = "failed"
+
+    d = RUNS_DIR / f"ideation-p{project['id']}-a{attempt}"
+    d.mkdir(parents=True, exist_ok=True)
+    receipt = d / "receipt.md"
+    lines = [
+        f"# ideation receipt — attempt {attempt}", "",
+        f"- time: {utcnow()}",
+        f"- status: {status}",
+        f"- exit code: {result['exit_code']}",
+        f"- timed out: {result['timed_out']}",
+        f"- session: {result['session']}",
+        f"- cost usd: {result.get('cost', 0):.4f}",
+        f"- idea: {idea or '—'}",
+    ]
+    if err:
+        lines += [f"- error: {err[:1000]}"]
+    if result.get("text"):
+        lines += ["", "## Output", "", result["text"][-4000:]]
+    receipt.write_text("\n".join(lines) + "\n")
+    con.execute(
+        "INSERT INTO discovery(project_id, attempt, status, session_id, cost_usd, "
+        "receipt, idea, error, started_at, finished_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (project["id"], attempt, status, result.get("session"),
+         result.get("cost", 0.0), str(receipt), idea or None,
+         (err or None), started, utcnow()))
+    idea_path.unlink(missing_ok=True)
+    con.commit()
+    return idea or None
+
+
+def queue_next_candidate(con: sqlite3.Connection) -> str | None:
+    """Ensure the best next ranked candidate has an evidence packet ready."""
+    ensure_candidate_schema(con)
+    existing = con.execute(
+        "SELECT slug FROM candidate WHERE status IN ('packet-ready','approved') "
+        "ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, total DESC, "
+        "adoption DESC, slug LIMIT 1").fetchone()
+    if existing:
+        meta_set(con, "pending_next_candidate", existing["slug"])
+        con.commit()
+        return existing["slug"]
+    row = con.execute(
+        "SELECT slug FROM candidate WHERE status='ranked' "
+        "ORDER BY total DESC, adoption DESC, slug LIMIT 1").fetchone()
+    if not row:
+        log_event(con, "no-next-candidate", payload={})
+        con.commit()
+        return None
+    try:
+        write_evidence_packet(con, row["slug"])
+    except (OSError, ValueError) as e:
+        log_event(con, "next-candidate-prepare-failed",
+                  payload={"slug": row["slug"], "error": str(e)})
+        con.commit()
+        return None
+    meta_set(con, "pending_next_candidate", row["slug"])
+    log_event(con, "candidate-queued", payload={"slug": row["slug"]})
+    con.commit()
+    return row["slug"]
+
+
+def auto_stop_project(con: sqlite3.Connection, project: sqlite3.Row,
+                      reason: str) -> str | None:
+    now = utcnow()
+    con.execute("UPDATE project SET status='archived', archive_reason=?, completed_at=? "
+                "WHERE id=?", (reason, now, project["id"]))
+    log_event(con, "project-auto-stopped",
+              payload={"slug": project["slug"], "reason": reason})
+    meta_set(con, "next_due_at", "0")
+    nxt = queue_next_candidate(con)
+    con.commit()
+    return nxt
+
+
 def cmd_tick(args: argparse.Namespace) -> int:
     cfg = load_config()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -546,7 +771,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
         print("another instance holds the lock, skipping")
         return 0
     con = connect()
-    con.executescript(SCHEMA)
+    ensure_candidate_schema(con)
     meta_set(con, "last_tick_at", utcnow())
     con.commit()
     if PAUSE_PATH.exists():
@@ -556,21 +781,71 @@ def cmd_tick(args: argparse.Namespace) -> int:
     if due > time.time():
         print(f"backoff until {datetime.fromtimestamp(due, timezone.utc).isoformat(timespec='seconds')}")
         return 0
+    lc = lifecycle_cfg(cfg)
     project = active_project(con)
     if not project:
-        print("no active project; a human must run: factory new-project")
+        approved = con.execute(
+            "SELECT * FROM candidate WHERE status='approved' "
+            "ORDER BY total DESC, adoption DESC, slug LIMIT 1").fetchone()
+        if approved and lc["auto_start_approved"]:
+            gh = approved["github_visibility"] if "github_visibility" in approved.keys() else None
+            rc = cmd_new_project(argparse.Namespace(
+                slug=None, repo=None, thesis="", candidate=approved["slug"],
+                github=gh or None))
+            if rc != 0:
+                log_event(con, "auto-start-failed", payload={"slug": approved["slug"]})
+                con.commit()
+                print("auto-start failed; human inspection needed")
+                return 0
+            log_event(con, "project-auto-started", payload={"slug": approved["slug"]})
+            con.commit()
+            print(f"started approved project {approved['slug']}; awaiting next tick")
+            return 0
+        nxt = queue_next_candidate(con)
+        if nxt:
+            print(f"no active project; next candidate '{nxt}' has an evidence packet ready — "
+                  f"human must run: factory approve {nxt} --by \"Name\"")
+        else:
+            print("no active project and no ranked candidate; run factory scan/rank")
         return 0
+    if lc["auto_stop"]:
+        reason = project_stop_reason(con, cfg, project)
+        if reason:
+            nxt = auto_stop_project(con, project, reason)
+            msg = f"project {project['slug']} auto-stopped ({reason})"
+            if nxt:
+                msg += f"; next candidate '{nxt}' packet-ready for human approval"
+            print(msg)
+            return 0
     if project["status"] != "active":
         print("project is release-proposed; a human must confirm-release or archive it")
         return 0
     cycle = open_cycle(con, project["id"])
     if not cycle:
         feature = next_backlog_feature(con, project["id"])
+        ideated = False
         if not feature:
-            print("no open cycle and backlog is empty; add features to factory/backlog.md")
-            return 0
+            if lc["auto_ideate"]:
+                feature = ideate_feature(con, cfg, project)
+                ideated = bool(feature)
+                if not feature:
+                    fails = int(meta_get(con, f"ideation_failures_{project['id']}", "0") or 0)
+                    if fails >= lc["max_ideation_failures"] and lc["auto_stop"]:
+                        nxt = auto_stop_project(con, project, "ideation-exhausted")
+                        print(f"project {project['slug']} auto-stopped (ideation-exhausted)"
+                              + (f"; next candidate '{nxt}' packet-ready for human approval"
+                                 if nxt else ""))
+                    else:
+                        print("no open cycle; ideation produced no feature "
+                              f"(retry after {lc['ideation_cooldown_seconds']}s)")
+                    return 0
+            else:
+                print("no open cycle and backlog is empty; add features or enable [lifecycle] auto_ideate")
+                return 0
         cycle = create_cycle(con, cfg, project, feature)
         print(f"opened cycle {cycle['n']}: {feature}")
+        if ideated:
+            return 0
     last = last_run(con, cycle["id"])
     if last and last["status"] == "running":
         alive = bool(last["pid"]) and Path(f"/proc/{last['pid']}").exists()
@@ -801,6 +1076,8 @@ def ensure_candidate_schema(con: sqlite3.Connection) -> None:
     cols = {row[1] for row in con.execute("PRAGMA table_info(candidate)")}
     if "verdict" not in cols:
         con.execute("ALTER TABLE candidate ADD COLUMN verdict TEXT")
+    if "github_visibility" not in cols:
+        con.execute("ALTER TABLE candidate ADD COLUMN github_visibility TEXT")
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -848,18 +1125,13 @@ def cmd_rank(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_evidence(args: argparse.Namespace) -> int:
-    con = connect()
+def write_evidence_packet(con: sqlite3.Connection, slug: str) -> tuple[Path, str, sqlite3.Row]:
     ensure_candidate_schema(con)
-    row = con.execute("SELECT * FROM candidate WHERE slug=?",
-                      (args.slug,)).fetchone()
+    row = con.execute("SELECT * FROM candidate WHERE slug=?", (slug,)).fetchone()
     if not row:
-        print(f"error: unknown candidate {args.slug}", file=sys.stderr)
-        return 1
+        raise ValueError(f"unknown candidate {slug}")
     if row["score_detail"] is None:
-        print("error: run 'factory rank' before generating an evidence packet",
-              file=sys.stderr)
-        return 1
+        raise ValueError("run 'factory rank' before generating an evidence packet")
     detail = json.loads(row["score_detail"])
     scores = detail.get("scores", {})
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -907,8 +1179,19 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     con.execute("UPDATE candidate SET evidence_path=?, status=?, updated_at=? WHERE id=?",
                 (str(out), new_status, utcnow(), row["id"]))
     log_event(con, "candidate-evidence", payload={"slug": row["slug"], "path": str(out)})
+    return out, new_status, row
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    con = connect()
+    ensure_candidate_schema(con)
+    try:
+        out, new_status, _row = write_evidence_packet(con, args.slug)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     con.commit()
-    print(f"evidence packet for {row['slug']} written to {out} [{new_status}]")
+    print(f"evidence packet for {args.slug} written to {out} [{new_status}]")
     return 0
 
 
@@ -932,11 +1215,13 @@ def cmd_approve(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     now = utcnow()
+    github_visibility = getattr(args, "github", None)
     con.execute("UPDATE candidate SET status='approved', approved_by=?, "
-                "approved_at=?, updated_at=? WHERE id=?",
-                (args.by.strip(), now, now, row["id"]))
+                "approved_at=?, github_visibility=?, updated_at=? WHERE id=?",
+                (args.by.strip(), now, github_visibility, now, row["id"]))
     log_event(con, "candidate-approved",
-              payload={"slug": args.slug, "approved_by": args.by.strip()})
+              payload={"slug": args.slug, "approved_by": args.by.strip(),
+                       "github": github_visibility})
     con.commit()
     print(f"candidate {args.slug} approved by {args.by.strip()} on {now}")
     return 0
@@ -993,7 +1278,9 @@ def cmd_new_project(args: argparse.Namespace) -> int:
             print(f"error: {repo} is not a git repository", file=sys.stderr)
             return 1
     thesis = args.thesis or (candidate["pitch"] if candidate else "")
-    if args.github:
+    github_visibility = args.github or (
+        candidate["github_visibility"] if candidate and "github_visibility" in candidate.keys() else None)
+    if github_visibility:
         who = subprocess.run(["gh", "api", "user", "--jq", ".login"],
                              capture_output=True, text=True)
         if who.returncode != 0 or not who.stdout.strip():
@@ -1001,7 +1288,7 @@ def cmd_new_project(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 1
         owner = who.stdout.strip()
-        create = ["gh", "repo", "create", f"{owner}/{slug}", f"--{args.github}"]
+        create = ["gh", "repo", "create", f"{owner}/{slug}", f"--{github_visibility}"]
         if thesis:
             create += ["--description", thesis[:300]]
         res = subprocess.run(create, capture_output=True, text=True)
@@ -1079,10 +1366,13 @@ def cmd_status(args: argparse.Namespace) -> int:
                   f"exit={r['exit_code']} cost=${r['cost_usd'] or 0:.3f}")
     done = con.execute("SELECT COUNT(*) FROM cycle WHERE project_id=? AND status='done'",
                        (project["id"],)).fetchone()[0]
-    spent = con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM run r JOIN cycle c "
-                        "ON r.cycle_id=c.id WHERE c.project_id=?",
-                        (project["id"],)).fetchone()[0]
-    print(f"cycles done: {done}/10  spent: ${spent:.2f}")
+    cfg = load_config()
+    max_cycles = int((cfg.get("limits") or {}).get("max_cycles", 10))
+    spent = project_spent(con, project["id"])
+    print(f"cycles done: {done}/{max_cycles}  spent: ${spent:.2f}")
+    fails = meta_get(con, f"ideation_failures_{project['id']}", "0")
+    print(f"ideation failures: {fails}  pending next candidate: "
+          f"{meta_get(con, 'pending_next_candidate') or '—'}")
     print(f"next due: {meta_get(con, 'next_due_at', '0')}  last success: {meta_get(con, 'last_success_at')}")
     return 0
 
@@ -1109,9 +1399,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                               (project["id"],)).fetchone()[0]
         if blocked:
             alerts.append(f"{blocked} blocked cycle(s) need a human: factory retry|abort-cycle")
-        spent = con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM run r JOIN cycle c "
-                            "ON r.cycle_id=c.id WHERE c.project_id=?",
-                            (project["id"],)).fetchone()[0]
+        spent = project_spent(con, project["id"])
         if spent > cfg["limits"]["project_budget_usd"]:
             alerts.append(f"project spent ${spent:.2f} > budget ${cfg['limits']['project_budget_usd']}")
     free = shutil.disk_usage(ROOT).free / 1e9
@@ -1239,6 +1527,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = sub.add_parser("approve")
     ap.add_argument("slug")
     ap.add_argument("--by", required=True)
+    ap.add_argument("--github", choices=["private", "public"])
     ap.set_defaults(fn=cmd_approve)
     np = sub.add_parser("new-project")
     np.add_argument("--slug")
@@ -1264,7 +1553,9 @@ def build_parser() -> argparse.ArgumentParser:
     cr.set_defaults(fn=cmd_confirm_release)
     ar = sub.add_parser("archive")
     ar.add_argument("--reason", required=True,
-                    choices=["market-miss", "maintain-expired", "kill", "pivot"])
+                    choices=["market-miss", "maintain-expired", "kill", "pivot",
+                             "cycle-limit", "budget-exhausted", "blocked",
+                             "ideation-exhausted"])
     ar.set_defaults(fn=cmd_archive)
     return p
 
