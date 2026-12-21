@@ -48,7 +48,7 @@ FACTORY_DRY_RUN=1 factory tick            # mechanics test without model calls
 
 `factory tick` is long-running (up to stage_timeout_seconds, default 45 min). Prefer a timer/cron or detached background tick; use MCP `factory_tick` for async start.
 
-When backlog is empty, `tick` automatically runs the **ideate** stage to research and append one next feature; after repeated failures it stops the project. After each completed cycle, `tick` runs the **completion review** stage: the agent inspects README/docs/tests/backlog and decides `done` (auto-archives with reason `agent-done`) or `continue`. Deterministic stop rules also cover budget exhaustion, blocked cycles, ideation exhaustion, and a `hard_max_cycles` safety ceiling, then prepare the next ranked candidate's evidence packet. Only `factory approve` (human go) starts the next project — never run it automatically.
+When backlog is empty, `tick` automatically runs the **ideate** stage to research and append one next feature; after repeated failures it stops the project. After each completed cycle, `tick` runs the **completion review** stage: the agent inspects README/docs/tests/backlog and decides `done` (auto-archives with reason `agent-done`) or `continue`. Deterministic stop rules also cover budget exhaustion, blocked cycles, ideation exhaustion, and a `hard_max_cycles` safety ceiling, then prepare the next ranked candidate's evidence packet. Only `factory approve` (human go) starts the next project — never run it automatically. The publish stage auto-pushes verified commits to `origin` when `[lifecycle] auto_push = true` (default).
 
 ## MCP server
 

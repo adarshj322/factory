@@ -133,7 +133,7 @@ factory/prompts/    bundled stage prompts (or override in workspace prompts/)
 
 - `opencode` is the only executor exercised in this repo's tests; `claude`/`codex`/`custom` command builders and output parsers are tested, but live harness flags were not verified on machines without those CLIs installed.
 - `factory new-project --github` creates the repo via `gh` and pushes over HTTPS using the authenticated `gh` credential helper.
-- Phase 0 publish is a **shadow receipt**; the loop does not push project branches automatically.
+- The publish stage writes a shadow receipt and, with `[lifecycle] auto_push = true` (default), pushes the current branch to the project repo's `origin` over HTTPS using the authenticated `gh` credential helper. Projects without an `origin` remote skip the push; push failures fail the publish stage and retry with backoff.
 - `factory approve` is a CLI trust gate, not cryptographic authentication; restrict workspace access accordingly.
 - Ideation relies on the executor writing `state/next-feature.txt` (OpenCode runs with `--auto`; custom executors must permit writes to that path).
 

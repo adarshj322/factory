@@ -422,6 +422,34 @@ def run_verify(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
                 "duration": int(time.time() - started)}
 
 
+def push_project(project: sqlite3.Row) -> dict:
+    repo = Path(project["repo"])
+    if not (repo / ".git").exists():
+        return {"ok": True, "pushed": False, "reason": "not a git repository"}
+    remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo,
+                            capture_output=True, text=True)
+    if remote.returncode != 0:
+        return {"ok": True, "pushed": False, "reason": "no origin remote"}
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                           cwd=repo, capture_output=True, text=True)
+    if dirty.stdout.strip():
+        return {"ok": False, "pushed": False,
+                "reason": "uncommitted tracked changes in project repo"}
+    branch = subprocess.run(["git", "branch", "--show-current"], cwd=repo,
+                            capture_output=True, text=True).stdout.strip() or "HEAD"
+    try:
+        res = subprocess.run(
+            ["git", "-c", "credential.helper=!gh auth git-credential", "push",
+             "origin", branch], cwd=repo, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "pushed": False, "reason": "git push timed out"}
+    if res.returncode != 0:
+        return {"ok": False, "pushed": False, "branch": branch,
+                "reason": (res.stderr or res.stdout).strip()[-500:]}
+    return {"ok": True, "pushed": True, "branch": branch,
+            "output": (res.stdout or res.stderr).strip()[-500:]}
+
+
 def run_publish_shadow(con: sqlite3.Connection, project: sqlite3.Row,
                        cycle: sqlite3.Row) -> dict:
     body = [
@@ -483,6 +511,19 @@ def execute_stage(con: sqlite3.Connection, cfg: dict, project: sqlite3.Row,
         result = run_verify(con, cfg, project, cycle)
     elif stage == "publish":
         result = run_publish_shadow(con, project, cycle)
+        if lifecycle_cfg(cfg).get("auto_push", True):
+            push = push_project(project)
+            if push.get("pushed"):
+                result["text"] = (result.get("text") or "") + (
+                    f"\n\n## Auto-push\n\n- pushed to origin/{push.get('branch')}\n")
+            elif not push.get("ok"):
+                result["exit_code"] = 1
+                result["outcome"] = "push-failed"
+                result["text"] = (result.get("text") or "") + (
+                    f"\n\n## Auto-push failed\n\n{push.get('reason')}\n")
+            else:
+                result["text"] = (result.get("text") or "") + (
+                    f"\n\n## Auto-push skipped\n\n- {push.get('reason')}\n")
     else:
         result = run_model_stage(con, cfg, project, cycle, stage, attempt)
 
@@ -567,6 +608,7 @@ def lifecycle_cfg(cfg: dict) -> dict:
         "auto_ideate": bool(lc.get("auto_ideate", True)),
         "auto_stop": bool(lc.get("auto_stop", True)),
         "auto_start_approved": bool(lc.get("auto_start_approved", True)),
+        "auto_push": bool(lc.get("auto_push", True)),
         "ideation_cooldown_seconds": int(lc.get("ideation_cooldown_seconds", 1800)),
         "ideation_timeout_seconds": int(
             lc.get("ideation_timeout_seconds", limits.get("stage_timeout_seconds", 2700))),

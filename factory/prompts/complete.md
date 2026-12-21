@@ -24,4 +24,4 @@ Write ONLY one JSON object to {{OUT_PATH}}:
 
 {"decision": "done" | "continue", "summary": "one or two sentences", "remaining_gaps": ["..."]}
 
-If no sensible gap remains, write nothing and do not create the file.
+You MUST always create {{OUT_PATH}} with that JSON object — including when the decision is "done" (use "remaining_gaps": []). Never leave the file missing.

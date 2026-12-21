@@ -32,6 +32,7 @@ hype_cap = 49
 auto_ideate = true
 auto_stop = true
 auto_start_approved = true
+auto_push = true
 ideation_cooldown_seconds = 1800
 ideation_timeout_seconds = 900
 max_ideation_failures = 3
